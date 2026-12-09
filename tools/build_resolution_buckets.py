@@ -83,7 +83,7 @@ def build_manifest(split_dirs, image_subdir, mask_subdir, mask_suffix, batch_siz
 			for s in sizes:
 				bucket_counts[s] += 1
 
-			sample = {'image': str(img_path.resolve()), 'mask': str(mask_path.resolve()), 'native': [w, h], 'sizes': sizes}
+			sample = {'image': str(img_path.absolute()), 'mask': str(mask_path.absolute()), 'native': [w, h], 'sizes': sizes}
 			if resize is not None:
 				sample['resize'] = resize
 

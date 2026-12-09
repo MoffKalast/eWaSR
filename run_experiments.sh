@@ -39,10 +39,8 @@ report() {
 	done
 }
 
-run r2_noise0.067-0.147_e80 0,1 29501 --learning_rate 4e-6 --epochs 80 --noise_std 0.067 0.147
-run r2_noise0.133-0.293_e80 2,3 29502 --learning_rate 4e-6 --epochs 80 --noise_std 0.133 0.293
-run r2_noise0.2-0.44_e80 4,5 29503 --learning_rate 4e-6 --epochs 80 --noise_std 0.2 0.44
-run r2_noise0.25-0.55_e80 6,7 29504 --learning_rate 4e-6 --epochs 80 --noise_std 0.25 0.55
+#run d9_rn18_lr12e-6_66k 6,7 29534 --model ewasr_resnet18 --train_config configs/distill_train.yaml --val_config configs/lars166_val_manifest.json --learning_rate 1.2e-5 --epochs 40 --epoch_samples 40000 --source_power 0.5 --source_boost isonade:2
+#run d3_lr8e-6_33k 8,9 29503 --train_config configs/distill_train.yaml --learning_rate 8e-6 --epochs 40 --epoch_samples 20000 --source_power 0.5 --source_boost isonade:2
 
 while any_running; do
 	sleep $INTERVAL

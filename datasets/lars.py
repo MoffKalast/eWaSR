@@ -1,5 +1,7 @@
 import json
+import os
 import random
+import re
 from pathlib import Path
 from PIL import Image
 import numpy as np
@@ -7,6 +9,10 @@ import torch
 import torch.distributed as dist
 import torchvision.transforms.functional as TF
 import yaml
+
+
+def image_source(name):
+	return name.split('__')[0] if '__' in name else re.match(r'[a-zA-Z]*', name).group(0)
 
 
 def load_manifest(path):
@@ -63,6 +69,9 @@ class LaRSDataset(torch.utils.data.Dataset):
 		"""Per-sample candidate bucket sizes, consumed by the batch sampler."""
 		return [[tuple(s) for s in sample['sizes']] for sample in self.samples]
 
+	def sample_sources(self):
+		return [image_source(Path(sample['image']).stem) for sample in self.samples]
+
 	def __getitem__(self, index_and_size):
 		idx, size = index_and_size
 		width, height = size
@@ -109,12 +118,31 @@ class LaRSDataset(torch.utils.data.Dataset):
 
 
 class ResolutionBatchSampler(torch.utils.data.Sampler):
-	def __init__(self, sample_sizes, batch_size, train=True, seed=0):
+	def __init__(self, sample_sizes, batch_size, train=True, seed=0, sources=None, source_power=None, source_boost=None, epoch_samples=None):
 		self.sample_sizes = sample_sizes
 		self.batch_size = batch_size
 		self.train = train
 		self.seed = seed if seed is not None else 0
 		self.epoch = 0
+		self.by_source = None
+		self.epoch_size = len(sample_sizes)
+
+		if source_power is not None:
+			self.by_source = {}
+			for idx, source in enumerate(sources):
+				self.by_source.setdefault(source, []).append(idx)
+
+			boost = source_boost or {}
+			weights = {source: boost.get(source, 1.0) * len(indices) ** source_power for source, indices in self.by_source.items()}
+			total = sum(weights.values())
+			epoch_samples = epoch_samples or len(sample_sizes)
+			self.quotas = {source: round(epoch_samples * weight / total) for source, weight in weights.items()}
+			self.epoch_size = sum(self.quotas.values())
+
+			if int(os.environ.get('LOCAL_RANK', 0)) == 0:
+				print('%-24s %8s %8s %8s' % ('source', 'images', 'share', 'per epoch'))
+				for source in sorted(self.by_source, key=lambda s: -self.quotas[s]):
+					print('%-24s %8d %7.1f%% %8d' % (source, len(self.by_source[source]), 100 * self.quotas[source] / self.epoch_size, self.quotas[source]))
 
 	def _world_rank(self):
 		if dist.is_available() and dist.is_initialized():
@@ -124,14 +152,27 @@ class ResolutionBatchSampler(torch.utils.data.Sampler):
 	def _num_train_batches(self):
 		world, _ = self._world_rank()
 		buckets = {size for sizes in self.sample_sizes for size in sizes}
-		return (len(self.sample_sizes) // self.batch_size - len(buckets)) // world
+		return (self.epoch_size // self.batch_size - len(buckets)) // world
+
+	def _epoch_indices(self, rng):
+		if self.by_source is None:
+			return range(len(self.sample_sizes))
+
+		indices = []
+		for source, pool in self.by_source.items():
+			drawn = []
+			while len(drawn) < self.quotas[source]:
+				drawn += rng.sample(pool, len(pool))
+			indices += drawn[:self.quotas[source]]
+
+		return indices
 
 	def _train_batches(self, seed):
 		rng = random.Random(seed)
 
 		by_bucket = {}
-		for idx, sizes in enumerate(self.sample_sizes):
-			by_bucket.setdefault(rng.choice(sizes), []).append(idx)
+		for idx in self._epoch_indices(rng):
+			by_bucket.setdefault(rng.choice(self.sample_sizes[idx]), []).append(idx)
 
 		batches = []
 		for size, indices in by_bucket.items():

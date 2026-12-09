@@ -1,6 +1,7 @@
 import argparse
 import csv
 import itertools
+import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -18,12 +19,16 @@ import matplotlib.pyplot as plt
 
 import wasr.models as models
 from wasr.utils import load_weights
-from datasets.lars import LaRSDataset
+from datasets.lars import LaRSDataset, image_source
 from datasets.transforms import PytorchHubNormalization
 
 OBSTACLE, WATER, SKY, IGNORE = 0, 1, 2, 3
 PALETTE = np.array([[247, 195, 37], [41, 167, 224], [90, 75, 164], [0, 0, 0]], dtype=np.uint8)
-METRICS = {'miou': True, 'iou_obstacle': True, 'iou_water': True, 'iou_sky': True, 'accuracy': True, 'water_edge_f1': True, 'false_obstacle': False, 'missed_obstacle': False, 'spurious_blobs': False}
+IMAGE_METRICS = {'miou': True, 'iou_obstacle': True, 'iou_water': True, 'iou_sky': True, 'accuracy': True, 'water_edge_f1': True, 'false_obstacle': False, 'missed_obstacle': False, 'spurious_blobs': False}
+RECALL_SIZES = (('small', 1, 16 ** 2), ('medium', 16 ** 2, 48 ** 2), ('large', 48 ** 2, np.inf))
+COVERAGE = 0.5
+METRICS = {**IMAGE_METRICS, **{'recall_' + name: True for name, _, _ in RECALL_SIZES}}
+THING_SEGMENTS = {}
 CAPTION_METRICS = ('miou', 'iou_obstacle', 'water_edge_f1', 'false_obstacle', 'missed_obstacle', 'spurious_blobs')
 BINS = np.linspace(0, 1, 101)
 
@@ -36,8 +41,10 @@ def get_arguments():
 	parser.add_argument('--test_config', type=str, default='configs/lars_test.yaml')
 	parser.add_argument('--output_dir', type=str, default='output/eval')
 	parser.add_argument('--runs', type=str, nargs='*', default=None, help='Run names to evaluate (directory names under logs_dir). All runs if omitted.')
-	parser.add_argument('--worst', type=int, default=8, help='Number of worst examples saved per run.')
-	parser.add_argument('--worst_by', type=str, default='miou', choices=list(METRICS))
+	parser.add_argument('--worst', type=int, default=20, help='Number of worst examples saved per run.')
+	parser.add_argument('--worst_sources', type=str, nargs='*', default=['isonade', 'inhouse'], help='Sources that also get their own worst examples.')
+	parser.add_argument('--worst_per_source', type=int, default=5, help='Number of worst examples saved for each of --worst_sources.')
+	parser.add_argument('--worst_by', type=str, default='miou', choices=list(IMAGE_METRICS))
 	parser.add_argument('--tolerance', type=int, default=2, help='Pixel distance within which a predicted water edge counts as matching the ground truth one.')
 	parser.add_argument('--workers', type=int, default=2, help='Data loading workers per evaluation process.')
 	parser.add_argument('--batch', type=int, default=1, help='Test images per forward pass; images are batched with others of the same resolution.')
@@ -136,6 +143,54 @@ def image_metrics(pred, gt, tolerance):
 	return result
 
 
+def thing_segments(image_path):
+	root = Path(image_path).parent.parent
+
+	if root not in THING_SEGMENTS:
+		THING_SEGMENTS[root] = {}
+		path = root / 'panoptic_annotations.json'
+
+		if path.exists():
+			with open(path) as f:
+				data = json.load(f)
+
+			things = {c['id'] for c in data['categories'] if c.get('isthing')}
+			THING_SEGMENTS[root] = {Path(a['file_name']).stem: [s['id'] for s in a['segments_info'] if s['category_id'] in things and not s.get('iscrowd', 0)] for a in data['annotations']}
+
+	return THING_SEGMENTS[root].get(Path(image_path).stem)
+
+
+def instance_map(image_path, size):
+	instances = np.zeros((size[1], size[0]), dtype=np.int32)
+	segments = thing_segments(image_path)
+	mask_path = Path(image_path).parent.parent / 'panoptic_masks' / (Path(image_path).stem + '.png')
+
+	if not segments or not mask_path.exists():
+		return instances
+
+	rgb = np.array(Image.open(mask_path).convert('RGB').resize(tuple(size), Image.NEAREST)).astype(np.int64)
+	ids = rgb[..., 0] + 256 * rgb[..., 1] + 65536 * rgb[..., 2]
+
+	for k, segment in enumerate(segments, 1):
+		instances[ids == segment] = k
+
+	return instances
+
+
+def instance_recall(pred, instances):
+	area = np.bincount(instances.ravel())
+	hit = np.bincount(instances[pred == OBSTACLE], minlength=len(area))
+	found = hit[1:] >= COVERAGE * area[1:]
+
+	result = {}
+	for name, low, high in RECALL_SIZES:
+		selected = (area[1:] >= low) & (area[1:] < high)
+		result[name + '_found'] = int((found & selected).sum())
+		result[name + '_total'] = int(selected.sum())
+
+	return result
+
+
 class EvalBatches(Dataset):
 	def __init__(self, dataset, items, batches):
 		self.dataset = dataset
@@ -150,7 +205,8 @@ class EvalBatches(Dataset):
 		image = torch.stack([features['image'] for features, _ in samples])
 		gt = torch.from_numpy(np.stack([hard_labels(labels['segmentation']) for _, labels in samples]))
 		names = [labels['img_name'] for _, labels in samples]
-		return self.batches[i], image, gt, names
+		instances = torch.from_numpy(np.stack([instance_map(self.dataset.samples[self.items[position][0]]['image'], self.items[position][1]) for position in self.batches[i]]))
+		return self.batches[i], image, gt, instances, names
 
 
 def make_batches(items, batch):
@@ -171,12 +227,12 @@ def evaluate(model, dataset, items, args, show_progress):
 	rows = []
 	histograms = {'water': np.zeros(len(BINS) - 1, dtype=np.int64), 'false_obstacle': np.zeros(len(BINS) - 1, dtype=np.int64)}
 
-	for positions, image, gt, names in tqdm(loader, leave=False, disable=not show_progress):
+	for positions, image, gt, instances, names in tqdm(loader, leave=False, disable=not show_progress):
 		probs = predict(model, image)
-		for position, prob, g, name in zip(positions, probs, gt, names):
+		for position, prob, g, inst, name in zip(positions, probs, gt, instances, names):
 			g = g.numpy().astype(np.int64)
 			pred = prob.argmax(0)
-			rows.append({'image': name, 'position': position, 'width': g.shape[1], 'height': g.shape[0], **image_metrics(pred, g, args.tolerance)})
+			rows.append({'image': name, 'position': position, 'width': g.shape[1], 'height': g.shape[0], **image_metrics(pred, g, args.tolerance), **instance_recall(pred, inst.numpy())})
 
 			if args.confidence:
 				water = g == WATER
@@ -199,7 +255,7 @@ def make_panel(image, gt, pred, caption):
 	return canvas
 
 
-def save_worst(model, dataset, items, rows, run_dir, count, metric):
+def save_worst(model, dataset, items, rows, run_dir, count, metric, prefix):
 	ranked = sorted((row for row in rows if not np.isnan(row[metric])), key=lambda row: row[metric], reverse=not METRICS[metric])
 
 	for rank, row in enumerate(ranked[:count], 1):
@@ -209,7 +265,7 @@ def save_worst(model, dataset, items, rows, run_dir, count, metric):
 		gt = hard_labels(labels['segmentation']).astype(np.int64)
 
 		caption = '%s   ' % row['image'] + '   '.join('%s %.4g' % (m, row[m]) for m in CAPTION_METRICS)
-		make_panel(image, gt, pred, caption).save(run_dir / ('worst_%02d_%s.png' % (rank, row['image'])))
+		make_panel(image, gt, pred, caption).save(run_dir / ('%s_%02d_%s.png' % (prefix, rank, row['image'])))
 
 
 def write_csv(path, rows):
@@ -221,9 +277,14 @@ def write_csv(path, rows):
 
 def plot_ranking(summary, path):
 	height = max(2.5, 0.35 * len(summary) + 1)
-	fig, axes = plt.subplots(3, 3, figsize=(20, 3 * height))
+	rows = (len(METRICS) + 2) // 3
+	fig, axes = plt.subplots(rows, 3, figsize=(20, rows * height))
 
 	for ax, (metric, higher) in zip(axes.flat, METRICS.items()):
+		if not all(np.isfinite(row[metric]) for row in summary):
+			ax.axis('off')
+			continue
+
 		ranked = sorted(summary, key=lambda row: row[metric], reverse=not higher)
 		values = [row[metric] for row in ranked]
 
@@ -290,9 +351,17 @@ def evaluate_run(label, weights, args, show_progress):
 	run_dir = Path(args.output_dir) / label
 	run_dir.mkdir(parents=True, exist_ok=True)
 	write_csv(run_dir / 'per_image.csv', rows)
-	save_worst(model, dataset, items, rows, run_dir, args.worst, args.worst_by)
+	save_worst(model, dataset, items, rows, run_dir, args.worst, args.worst_by, 'worst')
 
-	summary = {'label': label, 'images': len(rows), **{m: float(np.nanmean([row[m] for row in rows])) for m in METRICS}}
+	for source in args.worst_sources:
+		save_worst(model, dataset, items, [row for row in rows if image_source(row['image']) == source], run_dir, args.worst_per_source, args.worst_by, 'worst_' + source)
+
+	summary = {'label': label, 'images': len(rows), **{m: float(np.nanmean([row[m] for row in rows])) for m in IMAGE_METRICS}}
+
+	for name, _, _ in RECALL_SIZES:
+		total = sum(row[name + '_total'] for row in rows)
+		summary['recall_' + name] = sum(row[name + '_found'] for row in rows) / total if total else float('nan')
+		summary[name + '_instances'] = total
 	print('%s done on %d images\n  %s' % (label, len(rows), '  '.join('%s %.4f' % (m, summary[m]) for m in METRICS)), flush=True)
 
 	return summary, histograms

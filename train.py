@@ -61,6 +61,12 @@ def get_arguments(input_args=None):
                         help="Number of workers used for data loading.")
     parser.add_argument("--prefetch_factor", type=int, default=PREFETCH_FACTOR,
                         help="Batches prefetched per worker. Lowering this reduces /dev/shm usage, which scales as workers * prefetch_factor * batch_size.")
+    parser.add_argument("--source_power", type=float, default=None,
+                        help="Sample training images per source, each source weighted by its image count to this power (0.5 = square root). Off by default.")
+    parser.add_argument("--source_boost", type=str, nargs='*', default=None,
+                        help="Extra weight per source on top of --source_power, e.g. isonade:2 atlantis:2.")
+    parser.add_argument("--epoch_samples", type=int, default=None,
+                        help="Images drawn per epoch with --source_power. Defaults to the number of images in the manifest.")
     parser.add_argument("--random_seed", type=int, default=RANDOM_SEED,
                         help="Random seed to have reproducible results.")
     parser.add_argument("--pretrained", type=bool, default=PRETRAINED_DEEPLAB,
@@ -112,7 +118,8 @@ def train_wasr(args):
     prefetch_factor = args.prefetch_factor if args.workers > 0 else None
 
     train_ds = LaRSDataset(args.train_config, transform=transform, normalize_t=normalize_t)
-    train_sampler = ResolutionBatchSampler(train_ds.sample_sizes(), args.batch_size, train=True, seed=args.random_seed)
+    source_boost = {name: float(weight) for name, weight in (item.rsplit(':', 1) for item in args.source_boost or [])}
+    train_sampler = ResolutionBatchSampler(train_ds.sample_sizes(), args.batch_size, train=True, seed=args.random_seed, sources=train_ds.sample_sources(), source_power=args.source_power, source_boost=source_boost, epoch_samples=args.epoch_samples)
     train_dl = DataLoader(train_ds, batch_sampler=train_sampler, num_workers=args.workers, prefetch_factor=prefetch_factor)
 
     val_dl = None

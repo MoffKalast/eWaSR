@@ -43,6 +43,8 @@ class LitModel(pl.LightningModule):
                             help="Number of training epochs.")
         parser.add_argument("--lr_decay_pow", type=float, default=LR_DECAY_POW,
                             help="Decay parameter to compute the learning rate decay.")
+        parser.add_argument("--warmup_steps", type=int, default=0,
+                            help="Ramp the learning rate up linearly over this many optimizer steps at the start of training.")
         parser.add_argument("--weight_decay", type=float, default=WEIGHT_DECAY,
                             help="Regularisation parameter for L2-loss.")
         parser.add_argument("--focal_loss_scale", type=str, default=FOCAL_LOSS_SCALE, choices=['logits', 'labels'],
@@ -74,6 +76,7 @@ class LitModel(pl.LightningModule):
         self.momentum = args.momentum
         self.weight_decay = args.weight_decay
         self.lr_decay_pow = args.lr_decay_pow
+        self.warmup_steps = args.warmup_steps
         self.focal_loss_scale = args.focal_loss_scale
         self.separation_loss = not args.no_separation_loss
         self.separation_loss_lambda = args.separation_loss_lambda
@@ -213,13 +216,15 @@ class LitModel(pl.LightningModule):
             {'params': decoder_b_parameters, 'lr': self.learning_rate * 20, 'name': 'decoder_biases'},
         ], momentum=self.momentum, alpha=0.9, weight_decay=self.weight_decay)
 
-        # Decaying LR function
-        lr_fn = lambda epoch: (1 - epoch/self.epochs) ** self.lr_decay_pow
+        self.steps_per_epoch = max(1, self.trainer.estimated_stepping_batches // self.epochs)
+        scheduler = LambdaLR(optimizer, self.lr_factor)
 
-        # Decaying learning rate (updated each epoch)
-        scheduler = LambdaLR(optimizer, lr_fn)
+        return [optimizer], [{'scheduler': scheduler, 'interval': 'step'}]
 
-        return [optimizer], [scheduler]
+    def lr_factor(self, step):
+        decay = (1 - (step // self.steps_per_epoch) / self.epochs) ** self.lr_decay_pow
+        warmup = min(1.0, (step + 1) / self.warmup_steps) if self.warmup_steps > 0 else 1.0
+        return decay * warmup
 
     def on_save_checkpoint(self, checkpoint):
         # Export the model weights
